@@ -16,6 +16,7 @@
 #include <system_error>
 #include <fcntl.h>
 #include <libudev.h>
+#include <linux/hidraw.h>
 #include <linux/input.h>
 #include <sys/ioctl.h>
 #include <sys/timerfd.h>
@@ -39,6 +40,15 @@ constexpr auto FIRST_RETRY_DELAY = std::chrono::milliseconds(500);
 constexpr auto LONGEST_RETRY_DELAY = std::chrono::milliseconds(30'000);
 // Without udev: how often to look for the puck.
 constexpr auto RESCAN_INTERVAL = std::chrono::milliseconds(5'000);
+// A controller that's on sends ~60 reports per second or more; one second of silence means off.
+constexpr auto CONTROLLER_ACTIVE_WINDOW = std::chrono::milliseconds(1000);
+// Valve's controller protocol (SDL's controller_constants.h): feature reports are 64 bytes,
+// report ID 1, then a message type and the payload's length. "Turn off controller" takes "off!".
+constexpr std::size_t FEATURE_REPORT_SIZE = 64;
+constexpr uint8_t FEATURE_REPORT_ID = 0x01;
+constexpr uint8_t ID_TURN_OFF_CONTROLLER = 0x9F;
+constexpr std::string_view TURN_OFF_PAYLOAD = "off!";
+
 // How long the device state must stay unchanged before it's logged.
 constexpr auto STATE_LOG_DELAY = std::chrono::milliseconds(300);
 // Exists while udevd runs; without it, a udev monitor never receives anything.
@@ -221,7 +231,8 @@ int SteamControllerPuck::openNewSlotInterfaces() {
         const std::filesystem::path devicePath = deviceDirectories_.devices / hidrawEntry.filename();
         if (std::ranges::find(slotInterfaces_, devicePath, &OpenDevice::devicePath) != slotInterfaces_.end()) continue;
 
-        FileDescriptor slotFileDescriptor(open(devicePath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+        // Writable too: commands such as "turn off" go to the controller through its slot.
+        FileDescriptor slotFileDescriptor(open(devicePath.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
         if (!slotFileDescriptor.isValid()) {
             reportFailure(devicePath, "open", errno);
             ++failureCount;
@@ -313,6 +324,9 @@ void SteamControllerPuck::readReports(const int slotFileDescriptor) {
         // Each read returns exactly one report.
         const ssize_t bytesRead = read(slotFileDescriptor, reportBuffer.data(), reportBuffer.size());
         if (bytesRead > 0) {
+            const auto slotInterface = std::ranges::find_if(slotInterfaces_,
+                [slotFileDescriptor](const OpenDevice& openDevice) { return openDevice.fileDescriptor.get() == slotFileDescriptor; });
+            if (slotInterface != slotInterfaces_.end()) slotInterface->lastReportTime = std::chrono::steady_clock::now();
             reportHandler_(std::span<const uint8_t>(reportBuffer.data(), static_cast<std::size_t>(bytesRead)));
             continue;
         }
@@ -322,6 +336,28 @@ void SteamControllerPuck::readReports(const int slotFileDescriptor) {
         closeSlotInterface(slotFileDescriptor, bytesRead < 0 ? std::strerror(errno) : "end of file");
         return;
     }
+}
+
+int SteamControllerPuck::turnOffActiveControllers() {
+    std::array<uint8_t, FEATURE_REPORT_SIZE> command{};
+    command[0] = FEATURE_REPORT_ID;
+    command[1] = ID_TURN_OFF_CONTROLLER;
+    command[2] = static_cast<uint8_t>(TURN_OFF_PAYLOAD.size());
+    std::ranges::copy(TURN_OFF_PAYLOAD, command.begin() + 3);
+
+    const auto now = std::chrono::steady_clock::now();
+    int turnedOffCount = 0;
+    for (const OpenDevice& slotInterface : slotInterfaces_) {
+        if (now - slotInterface.lastReportTime > CONTROLLER_ACTIVE_WINDOW) continue;   // no controller on
+        if (ioctl(slotInterface.fileDescriptor.get(), HIDIOCSFEATURE(FEATURE_REPORT_SIZE), command.data()) < 0) {
+            log_.log("Steam Controller: cannot turn off ({}): {}", slotInterface.devicePath.string(),
+                     std::strerror(errno));
+            continue;
+        }
+        log_.log("Steam Controller: turned off ({})", slotInterface.devicePath.string());
+        ++turnedOffCount;
+    }
+    return turnedOffCount;
 }
 
 void SteamControllerPuck::scheduleRetry() {

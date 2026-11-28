@@ -49,10 +49,16 @@ public:
     // read the controller themselves. Reports keep arriving either way.
     void setLizardModeGrabbed(bool grabbed);
 
+    // Switches off every controller that is on (sent a report in the last second), like
+    // Steam + Y does in Steam. Returns how many were sent the command.
+    int turnOffActiveControllers();
+
 private:
     struct OpenDevice {
         std::filesystem::path devicePath;
         FileDescriptor fileDescriptor;
+        // Slot interfaces only: when its controller last sent a report.
+        std::chrono::steady_clock::time_point lastReportTime{};
     };
 
     struct UdevDeleter {

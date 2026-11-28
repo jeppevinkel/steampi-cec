@@ -86,12 +86,12 @@ ControllerRouter::ControllerRouter(const int epollFileDescriptor,
                                            PowerStateMachine& powerStateMachine,
                                            VirtualKeyboard* virtualKeyboard,
                                            Logger& log,
-                                           std::function<void()> backHeld)
+                                           Callbacks callbacks)
     : powerStateMachine_(powerStateMachine),
       virtualKeyboard_(virtualKeyboard),
       log_(log),
       repeatTimerFileDescriptor_(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)),
-      backHeld_(std::move(backHeld)),
+      callbacks_(std::move(callbacks)),
       backHoldTimerFileDescriptor_(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)) {
     if (!repeatTimerFileDescriptor_.isValid()
         || !watchForInput(epollFileDescriptor, repeatTimerFileDescriptor_.get())) {
@@ -115,6 +115,7 @@ void ControllerRouter::onReport(const std::span<const uint8_t> report) {
         decoder_.reset();
         stopRepeating();
         cancelBackHold();
+        isSteamButtonHeld_ = false;   // let go while the controller was off (or Steam + Y)
         log_.write("Controller: turned on");
         powerStateMachine_.onControllerButtonPressed(/*isTakeOverButton=*/false);
     }
@@ -129,6 +130,9 @@ void ControllerRouter::onReport(const std::span<const uint8_t> report) {
         }
         if (isTimingBackHold_ && !(decoder_.pressedButtons() & buttonBit(ControllerButton::B))) {
             cancelBackHold();   // let go before the hold counted
+        }
+        if (isSteamButtonHeld_ && !(decoder_.pressedButtons() & buttonBit(ControllerButton::Steam))) {
+            onSteamButtonReleased();
         }
         return;
     }
@@ -145,15 +149,29 @@ void ControllerRouter::setMode(const ControllerMode mode) {
 
     stopRepeating();
     cancelBackHold();
+    isSteamButtonHeld_ = false;
     decoder_.reset();   // held buttons from the previous mode mean nothing in the new one
     mode_ = mode;
     log_.log("Controller: mode {}", controllerModeName(mode_));
 }
 
 void ControllerRouter::onNavigationButtonPressed(const ControllerButton button) {
-    const bool isTakeOverButton = button == ControllerButton::Steam;
-    if (powerStateMachine_.onControllerButtonPressed(isTakeOverButton)) {
-        stopRepeating();   // used for waking or taking over, not navigation
+    if (button == ControllerButton::Steam) {
+        // Takes the TV over when let go, unless it was used for Steam + Y in between.
+        isSteamButtonHeld_ = true;
+        wasSteamButtonCombined_ = false;
+        return;
+    }
+    if (button == ControllerButton::Y && isSteamButtonHeld_) {
+        wasSteamButtonCombined_ = true;
+        stopRepeating();
+        cancelBackHold();
+        log_.write("Controller: Steam + Y");
+        if (callbacks_.turnOffRequested) callbacks_.turnOffRequested();
+        return;
+    }
+    if (powerStateMachine_.onControllerButtonPressed(/*isTakeOverButton=*/false)) {
+        stopRepeating();   // used for waking, not navigation
         return;
     }
 
@@ -178,7 +196,7 @@ bool ControllerRouter::handleReadyFileDescriptor(const int readyFileDescriptor) 
         // Reports stopped while B was down (controller turned off): that's not a hold.
         if (std::chrono::steady_clock::now() - lastReportTime_ > CONTROLLER_SILENCE_LIMIT) return true;
         log_.write("Controller: B held");
-        if (backHeld_) backHeld_();
+        if (callbacks_.backHeld) callbacks_.backHeld();
         return true;
     }
     if (readyFileDescriptor != repeatTimerFileDescriptor_.get()) return false;
@@ -202,6 +220,12 @@ void ControllerRouter::startRepeating(const ControllerButton button, const int l
 void ControllerRouter::stopRepeating() {
     repeatingButton_.reset();
     disarmTimer(repeatTimerFileDescriptor_.get());
+}
+
+void ControllerRouter::onSteamButtonReleased() {
+    isSteamButtonHeld_ = false;
+    if (wasSteamButtonCombined_) return;
+    if (powerStateMachine_.onControllerButtonPressed(/*isTakeOverButton=*/true)) stopRepeating();
 }
 
 void ControllerRouter::cancelBackHold() {

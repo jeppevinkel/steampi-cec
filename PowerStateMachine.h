@@ -19,9 +19,11 @@ class PowerStateMachine {
 public:
     // Asks the running app (if any) to close; returns false if no app is running.
     using CloseRunningApp = std::function<bool(std::string_view reason)>;
+    using TurnOffController = std::function<void()>;
 
     PowerStateMachine(CEC::ICECAdapter* adapter, int wakeTimerFileDescriptor,
-                      int unattendedAppTimerFileDescriptor, Logger& log, CloseRunningApp closeRunningApp);
+                      int unattendedAppTimerFileDescriptor, int controllerOffTimerFileDescriptor,
+                      Logger& log, CloseRunningApp closeRunningApp, TurnOffController turnOffController);
 
     // Called once after the CEC adapter is open. Never turns the TV on: an update or reboot at
     // night shouldn't light up the living room. If the TV is already on, we take the source.
@@ -30,6 +32,7 @@ public:
     void requestStandby();       // later: launcher's standby button
     void onWakeTimerExpired();
     void onUnattendedAppTimerExpired();
+    void onControllerOffTimerExpired();
     void onCecEvent(CecEvent event);
     bool onControllerButtonPressed(bool isTakeOverButton);
 
@@ -45,6 +48,9 @@ private:
     static constexpr int MAXIMUM_ACTIVE_SOURCE_ATTEMPTS = 3;
     static constexpr auto APP_GRACE_AFTER_TV_STANDBY = std::chrono::minutes(5);
     static constexpr auto APP_GRACE_AFTER_SOURCE_SWITCH = std::chrono::minutes(30);
+    // Like Valve's own boxes, the controller goes off with the TV; the delay covers turning the
+    // TV off by accident.
+    static constexpr auto CONTROLLER_OFF_AFTER_TV_STANDBY = std::chrono::minutes(1);
     // Our Samsung only confirms (asks for deck status) when it actually switches to us. A TV that's
     // already on hears our first message, so silence after this long means it already shows us.
     static constexpr auto TV_ALREADY_ON_CONFIRMATION_WAIT = std::chrono::milliseconds(1000);
@@ -52,8 +58,10 @@ private:
     CEC::ICECAdapter* adapter_;
     int wakeTimerFileDescriptor_;
     int unattendedAppTimerFileDescriptor_;
+    int controllerOffTimerFileDescriptor_;
     Logger& log_;
     CloseRunningApp closeRunningApp_;
+    TurnOffController turnOffController_;
     PowerState state_ = PowerState::Standby;
     int activeSourceAttempts_ = 0;
     bool tvShowingOurInput_ = false;
