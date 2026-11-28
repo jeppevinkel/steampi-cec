@@ -25,11 +25,17 @@
 //   or showing another input.
 class ControllerRouter {
 public:
+    // Things the router can't do itself. Both only happen in Navigation mode: in Released mode
+    // the app handles the buttons (Steam Link has its own Steam + Y).
+    struct Callbacks {
+        std::function<void()> backHeld;          // B held, like Return held on the TV remote
+        std::function<void()> turnOffRequested;  // Steam + Y, like in Steam
+    };
+
     // virtualKeyboard may be null (uinput unavailable): waking still works, keys are skipped.
-    // backHeld runs when B is held in Navigation mode, like Return held on the TV remote.
     // Throws std::system_error if a timer can't be created.
     ControllerRouter(int epollFileDescriptor, PowerStateMachine& powerStateMachine,
-                     VirtualKeyboard* virtualKeyboard, Logger& log, std::function<void()> backHeld);
+                     VirtualKeyboard* virtualKeyboard, Logger& log, Callbacks callbacks);
 
     void onReport(std::span<const uint8_t> report);
 
@@ -38,6 +44,10 @@ public:
 
     void setMode(ControllerMode mode);
     [[nodiscard]] ControllerMode mode() const { return mode_; }
+
+    // Call after turning the controller off. The puck sends one more report ~0.5 s later, which
+    // would otherwise look like the controller turning on again (and wake the TV).
+    void onControllerTurnedOff();
 
     // The key B sends: Backspace for Flex Launcher; a running app may want another one.
     void setBackKeyCode(int linuxKeyCode) { backKeyCode_ = linuxKeyCode; }
@@ -48,6 +58,7 @@ private:
     void startRepeating(ControllerButton button, int linuxKeyCode);
     void stopRepeating();
     void cancelBackHold();
+    void onSteamButtonReleased();
 
     PowerStateMachine& powerStateMachine_;
     VirtualKeyboard* virtualKeyboard_;
@@ -55,9 +66,13 @@ private:
     ControllerMode mode_ = ControllerMode::Navigation;
     SteamControllerDecoder decoder_;
     FileDescriptor repeatTimerFileDescriptor_;
-    std::function<void()> backHeld_;
+    Callbacks callbacks_;
     FileDescriptor backHoldTimerFileDescriptor_;
     bool isTimingBackHold_ = false;
+    // The Steam button acts when let go, so it can also be held for Steam + Y.
+    bool isSteamButtonHeld_ = false;
+    std::chrono::steady_clock::time_point ignoreReportsUntil_{};
+    bool wasSteamButtonCombined_ = false;
     std::optional<ControllerButton> repeatingButton_;
     int repeatingKeyCode_ = 0;
     int backKeyCode_ = KEY_BACKSPACE;

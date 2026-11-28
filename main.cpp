@@ -210,10 +210,13 @@ int main(const int argumentCount, char* arguments[]) {
         timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
     FileDescriptor unattendedAppTimerFileDescriptor(
         timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+    FileDescriptor controllerOffTimerFileDescriptor(
+        timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
     FileDescriptor epollFileDescriptor(epoll_create1(EPOLL_CLOEXEC));
 
     if (!signalFileDescriptor.isValid() || !wakeTimerFileDescriptor.isValid()
-        || !unattendedAppTimerFileDescriptor.isValid() || !epollFileDescriptor.isValid()) {
+        || !unattendedAppTimerFileDescriptor.isValid() || !controllerOffTimerFileDescriptor.isValid()
+        || !epollFileDescriptor.isValid()) {
         g_log.log("Failed to create event file descriptors: {}", std::strerror(errno));
         g_log.close();
         return 4;
@@ -273,6 +276,7 @@ int main(const int argumentCount, char* arguments[]) {
     if (!watchForInput(epollFileDescriptor.get(), signalFileDescriptor.get())
         || !watchForInput(epollFileDescriptor.get(), wakeTimerFileDescriptor.get())
         || !watchForInput(epollFileDescriptor.get(), unattendedAppTimerFileDescriptor.get())
+        || !watchForInput(epollFileDescriptor.get(), controllerOffTimerFileDescriptor.get())
         || !watchForInput(epollFileDescriptor.get(), g_cecEventQueue.notificationFileDescriptor())) {
         g_log.log("epoll_ctl failed: {}", std::strerror(errno));
         closeCecAdapter();
@@ -317,18 +321,30 @@ int main(const int argumentCount, char* arguments[]) {
     }
 
     // 6. State machine. The controller or the TV itself wakes us; startup never turns the TV on.
+    const auto turnOffController = [&steamControllerPuck, &controllerRouter] {
+        if (!steamControllerPuck) return;
+        if (steamControllerPuck->turnOffActiveControllers() == 0) {
+            g_log.write("Steam Controller: none on");
+            return;
+        }
+        if (controllerRouter) controllerRouter->onControllerTurnedOff();
+    };
     PowerStateMachine powerStateMachine(g_adapter, wakeTimerFileDescriptor.get(),
-                                        unattendedAppTimerFileDescriptor.get(), g_log,
+                                        unattendedAppTimerFileDescriptor.get(),
+                                        controllerOffTimerFileDescriptor.get(), g_log,
         [&controlServer](const std::string_view reason) {
             return controlServer && controlServer->closeRunningApp(reason);
-        });
+        },
+        turnOffController);
     powerStateMachine.startUp();
 
     // Controller support is optional: if it can't be set up, CEC and the TV remote keep working.
     try {
         controllerRouter.emplace(epollFileDescriptor.get(), powerStateMachine,
-                                 g_virtualKeyboard.get(), g_log,
-                                 [&controlServer] { handleBackHeld(controlServer, "B was held on the controller"); });
+                                 g_virtualKeyboard.get(), g_log, ControllerRouter::Callbacks{
+            .backHeld = [&controlServer] { handleBackHeld(controlServer, "B was held on the controller"); },
+            .turnOffRequested = turnOffController,
+        });
         steamControllerPuck.emplace(epollFileDescriptor.get(), g_log,
             [&controllerRouter](const std::span<const uint8_t> report) {
                 controllerRouter->onReport(report);
@@ -368,6 +384,11 @@ int main(const int argumentCount, char* arguments[]) {
                     // Nothing to read means the timer was disarmed earlier in this batch.
                     if (consumeTimerExpiration(readyFileDescriptor)) {
                         powerStateMachine.onWakeTimerExpired();
+                    }
+
+                } else if (readyFileDescriptor == controllerOffTimerFileDescriptor.get()) {
+                    if (consumeTimerExpiration(readyFileDescriptor)) {
+                        powerStateMachine.onControllerOffTimerExpired();
                     }
 
                 } else if (readyFileDescriptor == unattendedAppTimerFileDescriptor.get()) {

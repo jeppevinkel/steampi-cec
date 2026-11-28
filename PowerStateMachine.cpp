@@ -11,13 +11,17 @@
 PowerStateMachine::PowerStateMachine(CEC::ICECAdapter* adapter,
                                      const int wakeTimerFileDescriptor,
                                      const int unattendedAppTimerFileDescriptor,
+                                     const int controllerOffTimerFileDescriptor,
                                      Logger& log,
-                                     CloseRunningApp closeRunningApp)
+                                     CloseRunningApp closeRunningApp,
+                                     TurnOffController turnOffController)
     : adapter_(adapter),
       wakeTimerFileDescriptor_(wakeTimerFileDescriptor),
       unattendedAppTimerFileDescriptor_(unattendedAppTimerFileDescriptor),
+      controllerOffTimerFileDescriptor_(controllerOffTimerFileDescriptor),
       log_(log),
-      closeRunningApp_(std::move(closeRunningApp)) {}
+      closeRunningApp_(std::move(closeRunningApp)),
+      turnOffController_(std::move(turnOffController)) {}
 
 void PowerStateMachine::startUp() {
     const auto tvPowerStatus = adapter_->GetDevicePowerStatus(CEC::CECDEVICE_TV);
@@ -29,6 +33,7 @@ void PowerStateMachine::startUp() {
     }
     log_.log("TV power status at startup: {}; staying in standby until woken",
              adapter_->ToString(tvPowerStatus));
+    armTimer(controllerOffTimerFileDescriptor_, CONTROLLER_OFF_AFTER_TV_STANDBY);
 }
 
 void PowerStateMachine::requestWake() {
@@ -59,6 +64,7 @@ void PowerStateMachine::requestWake() {
 }
 
 void PowerStateMachine::beginWaking(const char* reason, const bool tvAlreadyOn) {
+    disarmTimer(controllerOffTimerFileDescriptor_);   // the controller is wanted again
     state_ = PowerState::Waking;
     activeSourceAttempts_ = 0;
     // A booting TV may miss our first messages, so retry. A TV that's already on hears the first.
@@ -148,6 +154,7 @@ bool PowerStateMachine::onControllerButtonPressed(const bool isTakeOverButton) {
 
 void PowerStateMachine::enterActive() {
     disarmTimer(wakeTimerFileDescriptor_);
+    disarmTimer(controllerOffTimerFileDescriptor_);
     state_ = PowerState::Active;
     log_.log("State: Active ({})", tvShowingOurInput_ ? "on screen" : "not confirmed");
     // TODO: updateBackgroundPlayback();
@@ -168,7 +175,14 @@ void PowerStateMachine::enterStandby(const bool sendStandbyToTv) {
     tvShowingOurInput_ = false;
     state_ = PowerState::Standby;
     log_.write("State: Standby");
+    armTimer(controllerOffTimerFileDescriptor_, CONTROLLER_OFF_AFTER_TV_STANDBY);
     // TODO: updateBackgroundPlayback();
+}
+
+void PowerStateMachine::onControllerOffTimerExpired() {
+    if (state_ != PowerState::Standby) return;   // woken in the same epoll batch
+    log_.write("TV in standby for a minute: turning the controller off");
+    if (turnOffController_) turnOffController_();
 }
 
 void PowerStateMachine::onUnattendedAppTimerExpired() {
