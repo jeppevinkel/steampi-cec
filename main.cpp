@@ -321,10 +321,13 @@ int main(const int argumentCount, char* arguments[]) {
     }
 
     // 6. State machine. The controller or the TV itself wakes us; startup never turns the TV on.
-    const auto turnOffController = [&steamControllerPuck] {
-        if (steamControllerPuck && steamControllerPuck->turnOffActiveControllers() == 0) {
+    const auto turnOffController = [&steamControllerPuck, &controllerRouter] {
+        if (!steamControllerPuck) return;
+        if (steamControllerPuck->turnOffActiveControllers() == 0) {
             g_log.write("Steam Controller: none on");
+            return;
         }
+        if (controllerRouter) controllerRouter->onControllerTurnedOff();
     };
     PowerStateMachine powerStateMachine(g_adapter, wakeTimerFileDescriptor.get(),
                                         unattendedAppTimerFileDescriptor.get(),

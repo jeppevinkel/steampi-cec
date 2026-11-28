@@ -20,6 +20,8 @@ constexpr auto REPEAT_INTERVAL = std::chrono::milliseconds(100);
 // The controller sends ~60 reports per second while on. Silence longer than this means
 // it turned off, so held buttons from before are meaningless.
 constexpr auto CONTROLLER_SILENCE_LIMIT = std::chrono::milliseconds(500);
+// After we turn the controller off, reports this soon after are its goodbye, not a power-on.
+constexpr auto TURN_OFF_SETTLE_TIME = std::chrono::milliseconds(2000);
 // Holding B this long does what holding Return on the TV remote does: close the running app.
 constexpr auto BACK_HOLD_DURATION = std::chrono::milliseconds(1000);
 
@@ -105,6 +107,9 @@ ControllerRouter::ControllerRouter(const int epollFileDescriptor,
 
 void ControllerRouter::onReport(const std::span<const uint8_t> report) {
     const auto now = std::chrono::steady_clock::now();
+    // Not even counted as a report: the next real one after this comes after a silence, and so
+    // counts as the controller turning on.
+    if (now < ignoreReportsUntil_) return;
     const bool controllerCameBack = hasReceivedReport_ && now - lastReportTime_ > CONTROLLER_SILENCE_LIMIT;
     hasReceivedReport_ = true;
     lastReportTime_ = now;
@@ -220,6 +225,14 @@ void ControllerRouter::startRepeating(const ControllerButton button, const int l
 void ControllerRouter::stopRepeating() {
     repeatingButton_.reset();
     disarmTimer(repeatTimerFileDescriptor_.get());
+}
+
+void ControllerRouter::onControllerTurnedOff() {
+    ignoreReportsUntil_ = std::chrono::steady_clock::now() + TURN_OFF_SETTLE_TIME;
+    stopRepeating();
+    cancelBackHold();
+    isSteamButtonHeld_ = false;
+    decoder_.reset();
 }
 
 void ControllerRouter::onSteamButtonReleased() {

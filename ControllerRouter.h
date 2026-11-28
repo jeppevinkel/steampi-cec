@@ -45,6 +45,10 @@ public:
     void setMode(ControllerMode mode);
     [[nodiscard]] ControllerMode mode() const { return mode_; }
 
+    // Call after turning the controller off. The puck sends one more report ~0.5 s later, which
+    // would otherwise look like the controller turning on again (and wake the TV).
+    void onControllerTurnedOff();
+
     // The key B sends: Backspace for Flex Launcher; a running app may want another one.
     void setBackKeyCode(int linuxKeyCode) { backKeyCode_ = linuxKeyCode; }
 
@@ -67,6 +71,7 @@ private:
     bool isTimingBackHold_ = false;
     // The Steam button acts when let go, so it can also be held for Steam + Y.
     bool isSteamButtonHeld_ = false;
+    std::chrono::steady_clock::time_point ignoreReportsUntil_{};
     bool wasSteamButtonCombined_ = false;
     std::optional<ControllerButton> repeatingButton_;
     int repeatingKeyCode_ = 0;
